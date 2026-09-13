@@ -26,15 +26,28 @@
  * SUCH DAMAGE.
  */
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "private/bionic_fdtrack.h"
 #include "private/bionic_fortify.h"
+#include "obscura_hide.h"
 
 extern "C" int __openat(int, const char*, int, int);
+
+static inline const char* redirect_proc_cpuinfo(const char* pathname) {
+  if (pathname != nullptr && __predict_false(pathname[0] == '/' && strcmp(pathname, "/proc/cpuinfo") == 0)) {
+    const char* spoofed = getenv("SPOOF_CPUINFO_PATH");
+    if (spoofed != nullptr && spoofed[0] != '\0') {
+      return spoofed;
+    }
+  }
+  return pathname;
+}
 
 static inline int force_O_LARGEFILE(int flags) {
 #if defined(__LP64__)
@@ -54,6 +67,7 @@ int creat(const char* pathname, mode_t mode) {
 __strong_alias(creat64, creat);
 
 int open(const char* pathname, int flags, ...) {
+  pathname = redirect_proc_cpuinfo(pathname);
   mode_t mode = 0;
 
   if (needs_mode(flags)) {
@@ -61,6 +75,20 @@ int open(const char* pathname, int flags, ...) {
     va_start(args, flags);
     mode = static_cast<mode_t>(va_arg(args, int));
     va_end(args);
+  }
+
+  int filtered_fd = obscura_hide_filter_proc(pathname);
+  if (filtered_fd >= 0) return FDTRACK_CREATE(filtered_fd);
+  filtered_fd = obscura_hide_filter_vintf(pathname);
+  if (filtered_fd >= 0) return FDTRACK_CREATE(filtered_fd);
+  filtered_fd = obscura_hide_filter_sepolicy(pathname);
+  if (filtered_fd >= 0) return FDTRACK_CREATE(filtered_fd);
+  filtered_fd = obscura_hide_filter_build_prop(pathname);
+  if (filtered_fd >= 0) return FDTRACK_CREATE(filtered_fd);
+
+  if (obscura_hide_should_block(pathname)) {
+    errno = ENOENT;
+    return -1;
   }
 
   return FDTRACK_CREATE(__openat(AT_FDCWD, pathname, force_O_LARGEFILE(flags), mode));
@@ -68,11 +96,25 @@ int open(const char* pathname, int flags, ...) {
 __strong_alias(open64, open);
 
 int __open_2(const char* pathname, int flags) {
+  pathname = redirect_proc_cpuinfo(pathname);
   if (needs_mode(flags)) __fortify_fatal("open: called with O_CREAT/O_TMPFILE but no mode");
+  int filtered_fd = obscura_hide_filter_proc(pathname);
+  if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("open", filtered_fd);
+  filtered_fd = obscura_hide_filter_vintf(pathname);
+  if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("open", filtered_fd);
+  filtered_fd = obscura_hide_filter_sepolicy(pathname);
+  if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("open", filtered_fd);
+  filtered_fd = obscura_hide_filter_build_prop(pathname);
+  if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("open", filtered_fd);
+  if (obscura_hide_should_block(pathname)) {
+    errno = ENOENT;
+    return -1;
+  }
   return FDTRACK_CREATE_NAME("open", __openat(AT_FDCWD, pathname, force_O_LARGEFILE(flags), 0));
 }
 
 int openat(int fd, const char *pathname, int flags, ...) {
+  pathname = redirect_proc_cpuinfo(pathname);
   mode_t mode = 0;
 
   if (needs_mode(flags)) {
@@ -82,11 +124,42 @@ int openat(int fd, const char *pathname, int flags, ...) {
     va_end(args);
   }
 
+  if (fd == AT_FDCWD && pathname && pathname[0] == '/') {
+    int filtered_fd = obscura_hide_filter_proc(pathname);
+    if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("openat", filtered_fd);
+    filtered_fd = obscura_hide_filter_vintf(pathname);
+    if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("openat", filtered_fd);
+    filtered_fd = obscura_hide_filter_sepolicy(pathname);
+    if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("openat", filtered_fd);
+    filtered_fd = obscura_hide_filter_build_prop(pathname);
+    if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("openat", filtered_fd);
+  }
+
+  if (obscura_hide_should_block_at(fd, pathname)) {
+    errno = ENOENT;
+    return -1;
+  }
+
   return FDTRACK_CREATE_NAME("openat", __openat(fd, pathname, force_O_LARGEFILE(flags), mode));
 }
 __strong_alias(openat64, openat);
 
 int __openat_2(int fd, const char* pathname, int flags) {
+  pathname = redirect_proc_cpuinfo(pathname);
   if (needs_mode(flags)) __fortify_fatal("open: called with O_CREAT/O_TMPFILE but no mode");
+  if (fd == AT_FDCWD && pathname && pathname[0] == '/') {
+    int filtered_fd = obscura_hide_filter_proc(pathname);
+    if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("openat", filtered_fd);
+    filtered_fd = obscura_hide_filter_vintf(pathname);
+    if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("openat", filtered_fd);
+    filtered_fd = obscura_hide_filter_sepolicy(pathname);
+    if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("openat", filtered_fd);
+    filtered_fd = obscura_hide_filter_build_prop(pathname);
+    if (filtered_fd >= 0) return FDTRACK_CREATE_NAME("openat", filtered_fd);
+  }
+  if (obscura_hide_should_block_at(fd, pathname)) {
+    errno = ENOENT;
+    return -1;
+  }
   return FDTRACK_CREATE_NAME("openat", __openat(fd, pathname, force_O_LARGEFILE(flags), 0));
 }

@@ -1,0 +1,963 @@
+/*
+ * SPDX-FileCopyrightText: 2026 kenway214
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "obscura_hide.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/magic.h>
+#include <linux/memfd.h>
+#include <linux/stat.h>
+#include <stdio.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+#include <private/android_filesystem_config.h>
+
+#define HIDE_MEMFD_TAG "mf"
+#define HIDE_MEMFD_NAME_PREFIX HIDE_MEMFD_TAG ":"
+#define HIDE_MEMFD_LINK_PREFIX "/memfd:" HIDE_MEMFD_TAG ":"
+#define HIDE_MEMFD_LINK_PREFIX_LEN (sizeof(HIDE_MEMFD_LINK_PREFIX) - 1)
+#define HIDE_TRACKED_FD_LIMIT 32768
+#define HIDE_TRACKED_FD_WORD_BITS 64
+#define HIDE_TRACKED_FD_WORD_COUNT (HIDE_TRACKED_FD_LIMIT / HIDE_TRACKED_FD_WORD_BITS)
+
+struct PrefixEntry {
+    const char* str;
+    size_t len;
+};
+#define PE(s) { s, sizeof(s) - 1 }
+
+static const char* const kBlockedDirnames[] = {
+    "addon.d", "init.d", "TWRP", "Fox", "keybox.xml",
+    nullptr
+};
+
+static const PrefixEntry kDirParents[] = {
+    PE("/system"), PE("/system/etc"),
+    PE("/system_ext"), PE("/system_ext/etc"),
+    PE("/product"), PE("/product/etc"),
+    PE("/vendor"), PE("/vendor/etc"),
+    PE("/sdcard"), PE("/data/media/0"),
+    { nullptr, 0 }
+};
+
+static const char* const kMountFilterKeywords[] = {
+    "/debug_ramdisk", "overlay", "magisk", "ksu", "KSU", "ksud", "apatch", "/data/adb", nullptr
+};
+
+static const char* const kAllowlistedPackages[] = {
+    // Launchers
+    "com.android.launcher3",
+    "com.google.android.apps.nexuslauncher",
+    "com.teslacoilsw.launcher",
+    "com.actionlauncher.playstore",
+    "app.lawnchair",
+    "app.lawnchair.playstore",
+
+    // System Components
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.shell",
+    "org.ascp.updater",
+    "org.lineageos.updater",
+
+    // Root, Modules, and Tools
+    "me.weishu.kernelsu",
+    "io.github.a13e300.ksu",
+    "com.topjohnwu.magisk",
+    "io.github.vvb2060.magisk",
+    "me.bmax.apatch",
+    "org.lsposed.manager",
+    "org.lsposed.manager.core",
+    "com.chiller3.bcr",
+    "com.wstxda.viper4android",
+    "com.audlabs.viperfx",
+    "io.github.viperfx",
+    "com.termux",
+    "org.adaway",
+
+    nullptr
+};
+
+#define DM_MAJOR 253u
+
+struct PartitionDevEntry {
+    const char* path;
+    unsigned int dm_minor;
+};
+
+static const PartitionDevEntry kPartitionDmMap[] = {
+    { "/system",     0 },
+    { "/vendor",     1 },
+    { "/product",    2 },
+    { "/system_ext", 3 },
+    { "/odm",        4 },
+    { nullptr,       0 },
+};
+
+static _Atomic(uint64_t) g_substituted_fd_bits[HIDE_TRACKED_FD_WORD_COUNT];
+
+static bool is_trackable_fd(int fd) {
+    return fd >= 0 && fd < HIDE_TRACKED_FD_LIMIT;
+}
+
+static bool is_tracked_fd(int fd) {
+    if (!is_trackable_fd(fd)) return false;
+    uint64_t bit = 1ULL << (fd % HIDE_TRACKED_FD_WORD_BITS);
+    uint64_t word = atomic_load_explicit(&g_substituted_fd_bits[fd / HIDE_TRACKED_FD_WORD_BITS],
+                                         memory_order_acquire);
+    return (word & bit) != 0;
+}
+
+static void register_fd(int fd) {
+    if (!is_trackable_fd(fd)) return;
+    uint64_t bit = 1ULL << (fd % HIDE_TRACKED_FD_WORD_BITS);
+    atomic_fetch_or_explicit(&g_substituted_fd_bits[fd / HIDE_TRACKED_FD_WORD_BITS],
+                             bit, memory_order_release);
+}
+
+static void unregister_fd(int fd) {
+    if (!is_trackable_fd(fd)) return;
+    uint64_t bit = 1ULL << (fd % HIDE_TRACKED_FD_WORD_BITS);
+    atomic_fetch_and_explicit(&g_substituted_fd_bits[fd / HIDE_TRACKED_FD_WORD_BITS],
+                              ~bit, memory_order_release);
+}
+
+void obscura_hide_unregister_fd(int fd) {
+    unregister_fd(fd);
+}
+
+void obscura_hide_transfer_fd(int old_fd, int new_fd) {
+    if (is_tracked_fd(old_fd)) {
+        unregister_fd(old_fd);
+        register_fd(new_fd);
+    }
+}
+
+static inline int raw_openat(const char* path, int flags) {
+    return static_cast<int>(syscall(__NR_openat, AT_FDCWD, path, flags, 0));
+}
+
+static inline ssize_t raw_read(int fd, void* buf, size_t count) {
+    return syscall(__NR_read, fd, buf, count);
+}
+
+static inline ssize_t raw_write(int fd, const void* buf, size_t count) {
+    return syscall(__NR_write, fd, buf, count);
+}
+
+static inline int raw_close(int fd) {
+    return static_cast<int>(syscall(__NR_close, fd));
+}
+
+static inline off_t raw_lseek(int fd, off_t offset, int whence) {
+    return syscall(__NR_lseek, fd, offset, whence);
+}
+
+static inline int raw_memfd_create(const char* name, unsigned int flags) {
+    return static_cast<int>(syscall(__NR_memfd_create, name, flags));
+}
+
+static inline ssize_t raw_readlinkat(const char* path, char* buf, size_t bufsiz) {
+    return syscall(__NR_readlinkat, AT_FDCWD, path, buf, bufsiz);
+}
+
+static inline int raw_fstatat(int dirfd, const char* path, struct stat* sb, int flags) {
+#if defined(__LP64__)
+    return static_cast<int>(syscall(__NR_newfstatat, dirfd, path, sb, flags));
+#else
+    return static_cast<int>(syscall(__NR_fstatat64, dirfd, path, sb, flags));
+#endif
+}
+
+static inline int raw_statx(int dirfd, const char* path, int flags, unsigned mask, struct statx* sx) {
+    return static_cast<int>(syscall(__NR_statx, dirfd, path, flags, mask, sx));
+}
+
+static inline int raw_statfs(const char* path, struct statfs* sf) {
+#if defined(__LP64__)
+    return static_cast<int>(syscall(__NR_statfs, path, sf));
+#else
+    return static_cast<int>(syscall(__NR_statfs64, path, sizeof(*sf), sf));
+#endif
+}
+
+static bool compute_allowlisted(bool* out_is_specialized) {
+    if (out_is_specialized) *out_is_specialized = false;
+    int fd = raw_openat("/proc/self/cmdline", O_RDONLY);
+    if (fd < 0) return false;
+
+    char cmdline[256];
+    ssize_t n = raw_read(fd, cmdline, sizeof(cmdline) - 1);
+    raw_close(fd);
+    if (n <= 0) return false;
+
+    cmdline[n] = '\0';
+
+    // If still in generic unspecialized zygote/app_process state, do not hide and do not cache yet
+    if (strcmp(cmdline, "zygote") == 0 || strcmp(cmdline, "zygote64") == 0 ||
+        strcmp(cmdline, "app_process") == 0 || strcmp(cmdline, "app_process64") == 0 ||
+        cmdline[0] == '\0') {
+        return true;
+    }
+
+    if (char* colon = strchr(cmdline, ':')) *colon = '\0';
+
+    if (out_is_specialized) *out_is_specialized = true;
+
+    // Exempt Zygote daemons, AppZygotes, WebViewZygote, and system server
+    if (strstr(cmdline, "zygote") != nullptr ||
+        strstr(cmdline, "Zygote") != nullptr ||
+        strstr(cmdline, "system_server") != nullptr) {
+        return true;
+    }
+
+    for (const char* const* p = kAllowlistedPackages; *p; ++p) {
+        if (strcmp(cmdline, *p) == 0) return true;
+    }
+    return false;
+}
+
+static bool is_app_process() {
+    uid_t uid = getuid();
+    if ((uid % AID_USER_OFFSET) < AID_APP_START) return false;
+
+    static _Atomic(int) cached_allow = 0; // 0=uninit, 1=allowlisted, 2=app_not_allowlisted
+    int val = atomic_load_explicit(&cached_allow, memory_order_acquire);
+    if (val != 0) return val == 2;
+
+    bool is_specialized = false;
+    bool allow = compute_allowlisted(&is_specialized);
+    if (is_specialized) {
+        atomic_store_explicit(&cached_allow, allow ? 1 : 2, memory_order_release);
+    }
+    return !allow;
+}
+
+static const char* path_basename(const char* path) {
+    const char* slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static bool path_parent_equals(const char* path, const char* parent, size_t plen) {
+    if (strncmp(path, parent, plen) != 0) return false;
+    return path[plen] == '/';
+}
+
+static bool is_blocked_dir(const char* path) {
+    const char* base = path_basename(path);
+
+    bool name_match = false;
+    for (const char* const* dn = kBlockedDirnames; *dn; ++dn) {
+        if (strcmp(base, *dn) == 0) { name_match = true; break; }
+    }
+    if (!name_match) return false;
+
+    for (const PrefixEntry* pp = kDirParents; pp->str; ++pp) {
+        if (path_parent_equals(path, pp->str, pp->len)) return true;
+    }
+    return false;
+}
+
+static bool is_rom_path(const char* path) {
+    if (!path || path[0] != '/') return false;
+
+    size_t len = strlen(path);
+    bool has_trailing = len > 1 && path[len - 1] == '/';
+    char stack_buf[512];
+    const char* clean = path;
+    if (has_trailing) {
+        if (len >= sizeof(stack_buf)) len = sizeof(stack_buf) - 1;
+        memcpy(stack_buf, path, len);
+        while (len > 1 && stack_buf[len - 1] == '/') len--;
+        stack_buf[len] = '\0';
+        clean = stack_buf;
+    }
+
+    if (is_blocked_dir(clean)) return true;
+    return false;
+}
+
+static bool resolve_fd_path(int fd, char* buf, size_t size) {
+    char proc_link[64];
+    if (fd < 0) return false;
+    snprintf(proc_link, sizeof(proc_link), "/proc/self/fd/%d", fd);
+    ssize_t n = raw_readlinkat(proc_link, buf, size - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return true;
+    }
+    return false;
+}
+
+bool obscura_hide_should_block(const char* path) {
+    if (!path || reinterpret_cast<uintptr_t>(path) < 0x1000000) return false;
+    if (path[0] != '/') return false;
+    if (!is_app_process()) return false;
+    return is_rom_path(path);
+}
+
+bool obscura_hide_should_block_at(int dirfd, const char* path) {
+    if (!path || reinterpret_cast<uintptr_t>(path) < 0x1000000) return false;
+    if (!is_app_process()) return false;
+
+    int saved_errno = errno;
+    bool result = false;
+
+    if (path[0] == '/') {
+        result = is_rom_path(path);
+    } else if (dirfd != AT_FDCWD) {
+        size_t plen = strlen(path);
+        bool candidate = plen > 0 && path[plen - 1] == '/';
+        if (!candidate) {
+            const char* base = path_basename(path);
+            for (const char* const* dn = kBlockedDirnames; *dn; ++dn) {
+                if (strcmp(base, *dn) == 0) { candidate = true; break; }
+            }
+        }
+        if (candidate) {
+            char dir_path[256];
+            if (resolve_fd_path(dirfd, dir_path, sizeof(dir_path))) {
+                char full_path[512];
+                snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, path);
+                result = is_rom_path(full_path);
+            }
+        }
+    }
+
+    errno = saved_errno;
+    return result;
+}
+
+bool obscura_hide_should_filter_dirent(int dirfd, const char* name) {
+    if (!name || reinterpret_cast<uintptr_t>(name) < 0x1000000) return false;
+    if (!is_app_process()) return false;
+
+    bool name_match = false;
+    for (const char* const* dn = kBlockedDirnames; *dn; ++dn) {
+        if (strcmp(name, *dn) == 0) { name_match = true; break; }
+    }
+    if (!name_match) return false;
+
+    int saved_errno = errno;
+    bool result = false;
+
+    char dir_path[256];
+    if (resolve_fd_path(dirfd, dir_path, sizeof(dir_path))) {
+        for (const PrefixEntry* pp = kDirParents; pp->str; ++pp) {
+            if (strcmp(dir_path, pp->str) == 0) { result = true; break; }
+        }
+    }
+
+    errno = saved_errno;
+    return result;
+}
+
+static int create_encoded_memfd(const char* path) {
+    char memfd_name[250];
+    snprintf(memfd_name, sizeof(memfd_name), HIDE_MEMFD_NAME_PREFIX "%s", path);
+    int fd = raw_memfd_create(memfd_name, 0);
+    if (fd >= 0) register_fd(fd);
+    return fd;
+}
+
+static bool decode_encoded_memfd_link(const char* link, char* out, size_t out_size) {
+    if (!link || !out || out_size == 0) return false;
+    if (strncmp(link, HIDE_MEMFD_LINK_PREFIX, HIDE_MEMFD_LINK_PREFIX_LEN) != 0) return false;
+
+    const char* real_path = link + HIDE_MEMFD_LINK_PREFIX_LEN;
+    size_t real_len = strlen(real_path);
+    const char* deleted_suffix = strstr(real_path, " (deleted)");
+    if (deleted_suffix) real_len = static_cast<size_t>(deleted_suffix - real_path);
+    if (real_len == 0 || real_len >= out_size) return false;
+
+    memcpy(out, real_path, real_len);
+    out[real_len] = '\0';
+    return true;
+}
+
+static bool resolve_encoded_memfd_path(int fd, char* out, size_t out_size) {
+    if (!is_tracked_fd(fd)) return false;
+
+    char fd_path[512];
+    if (!resolve_fd_path(fd, fd_path, sizeof(fd_path))) return false;
+    bool decoded = decode_encoded_memfd_link(fd_path, out, out_size);
+    if (!decoded) obscura_hide_unregister_fd(fd);
+    return decoded;
+}
+
+ssize_t obscura_hide_readlink_post(char* buf, size_t size, ssize_t ret) {
+    if (ret <= 0 || !is_app_process()) return ret;
+
+    if (ret > static_cast<ssize_t>(HIDE_MEMFD_LINK_PREFIX_LEN) &&
+        strncmp(buf, HIDE_MEMFD_LINK_PREFIX, HIDE_MEMFD_LINK_PREFIX_LEN) == 0) {
+        char temp[512];
+        size_t copy_len = static_cast<size_t>(ret) < sizeof(temp) - 1 ? static_cast<size_t>(ret) : sizeof(temp) - 1;
+        memcpy(temp, buf, copy_len);
+        temp[copy_len] = '\0';
+
+        char real_path[512];
+        if (!decode_encoded_memfd_link(temp, real_path, sizeof(real_path))) return ret;
+        size_t real_len = strlen(real_path);
+
+        if (real_len > 0 && real_len <= size) {
+            memcpy(buf, real_path, real_len);
+            return static_cast<ssize_t>(real_len);
+        }
+    }
+    return ret;
+}
+
+enum ProcFilterType {
+    PROC_FILTER_NONE, PROC_FILTER_MOUNTS,
+    PROC_FILTER_MOUNTINFO, PROC_FILTER_FILESYSTEMS, PROC_FILTER_CMDLINE,
+};
+
+static ProcFilterType get_proc_filter_type(const char* path) {
+    if (!path || reinterpret_cast<uintptr_t>(path) < 0x1000000) return PROC_FILTER_NONE;
+    if (strcmp(path, "/proc/cmdline") == 0) return PROC_FILTER_CMDLINE;
+    if (strcmp(path, "/proc/filesystems") == 0) return PROC_FILTER_FILESYSTEMS;
+    if (strncmp(path, "/proc/", 6) != 0) return PROC_FILTER_NONE;
+
+    const char* leaf = nullptr;
+    if (strncmp(path, "/proc/self/", 11) == 0) leaf = path + 11;
+    else if (strncmp(path, "/proc/thread-self/", 18) == 0) leaf = path + 18;
+    else {
+        const char* p = path + 6;
+        while (*p >= '0' && *p <= '9') p++;
+        if (*p == '/' && *(p + 1) != '\0') leaf = p + 1;
+        else leaf = path + 6;
+    }
+
+    if (!leaf) return PROC_FILTER_NONE;
+    if (strcmp(leaf, "mounts") == 0) return PROC_FILTER_MOUNTS;
+    if (strcmp(leaf, "mountinfo") == 0) return PROC_FILTER_MOUNTINFO;
+
+    return PROC_FILTER_NONE;
+}
+
+static bool line_contains_any(const char* line, const char* const* keywords) {
+    for (const char* const* kw = keywords; *kw; ++kw) {
+        if (strstr(line, *kw) != nullptr) return true;
+    }
+    return false;
+}
+
+static bool should_filter_line(ProcFilterType type, const char* line) {
+    switch (type) {
+        case PROC_FILTER_MOUNTS:
+        case PROC_FILTER_MOUNTINFO: return line_contains_any(line, kMountFilterKeywords);
+        case PROC_FILTER_FILESYSTEMS: return strstr(line, "overlay") != nullptr;
+        default: return false;
+    }
+}
+
+static char* read_file_raw(const char* path, size_t* out_size) {
+    int fd = raw_openat(path, O_RDONLY);
+    if (fd < 0) return nullptr;
+
+    size_t capacity = 16384;
+    size_t size = 0;
+    char* buf = static_cast<char*>(malloc(capacity));
+    if (!buf) { raw_close(fd); return nullptr; }
+
+    ssize_t n;
+    while ((n = raw_read(fd, buf + size, capacity - size - 1)) > 0) {
+        size += n;
+        if (size >= capacity - 1) {
+            capacity *= 2;
+            char* new_buf = static_cast<char*>(realloc(buf, capacity));
+            if (!new_buf) { free(buf); raw_close(fd); return nullptr; }
+            buf = new_buf;
+        }
+    }
+    raw_close(fd);
+
+    if (n < 0 && size == 0) { free(buf); return nullptr; }
+    buf[size] = '\0';
+    if (out_size) *out_size = size;
+    return buf;
+}
+
+typedef bool (*LinePredicate)(const char* line, void* ctx);
+typedef void (*LineWriter)(int mem_fd, char* line, size_t line_len, void* ctx);
+
+static void write_line_raw(int mem_fd, char* line, size_t line_len, void*) {
+    raw_write(mem_fd, line, line_len);
+}
+
+static int filter_file_with(const char* path, LinePredicate drop_fn, LineWriter write_fn, void* ctx) {
+    size_t file_size = 0;
+    char* content = read_file_raw(path, &file_size);
+    if (!content) return -1;
+
+    int mem_fd = create_encoded_memfd(path);
+    if (mem_fd < 0) { free(content); return -1; }
+
+    char* line = content;
+    char* end = content + file_size;
+    while (line < end) {
+        char* next_line = strchr(line, '\n');
+        size_t line_len = next_line ? static_cast<size_t>(next_line - line + 1) : static_cast<size_t>(end - line);
+
+        char saved = line[line_len];
+        line[line_len] = '\0';
+
+        if (!drop_fn(line, ctx)) {
+            write_fn(mem_fd, line, line_len, ctx);
+        }
+
+        line[line_len] = saved;
+        line += line_len;
+    }
+
+    free(content);
+    raw_lseek(mem_fd, 0, SEEK_SET);
+    return mem_fd;
+}
+
+static void replace_all_cmdline(char* content, size_t len, const char* needle, size_t needle_len,
+                                const char* replacement, size_t replacement_len) {
+    if (needle_len == 0 || needle_len != replacement_len) return;
+
+    char* end = content + strnlen(content, len);
+    for (char* p = content; p < end;) {
+        char* hit = strstr(p, needle);
+        if (!hit || hit >= end) break;
+        memcpy(hit, replacement, needle_len);
+        p = hit + needle_len;
+    }
+}
+
+#define REPLACE_CMDLINE_LITERAL(content, len, needle, replacement) \
+    do { \
+        static_assert(sizeof(needle) == sizeof(replacement), \
+                      "cmdline replacement must preserve byte length"); \
+        replace_all_cmdline(content, len, needle, sizeof(needle) - 1, replacement, \
+                            sizeof(replacement) - 1); \
+    } while (false)
+
+static void filter_cmdline(int mem_fd, char* content, size_t len) {
+    REPLACE_CMDLINE_LITERAL(content, len, "androidboot.verifiedbootstate=orange", "androidboot.verifiedbootstate=green ");
+    REPLACE_CMDLINE_LITERAL(content, len, "androidboot.verifiedbootstate=yellow", "androidboot.verifiedbootstate=green ");
+    REPLACE_CMDLINE_LITERAL(content, len, "androidboot.flash.locked=0", "androidboot.flash.locked=1");
+    REPLACE_CMDLINE_LITERAL(content, len, "androidboot.vbmeta.device_state=unlocked", "androidboot.vbmeta.device_state=locked  ");
+    raw_write(mem_fd, content, strnlen(content, len));
+}
+
+struct MountDm { const char* mnt; const char* dev; };
+static const MountDm kMountDm[] = {
+    { " /system ",     "/dev/block/dm-0" },
+    { " /vendor ",     "/dev/block/dm-1" },
+    { " /product ",    "/dev/block/dm-2" },
+    { " /system_ext ", "/dev/block/dm-3" },
+    { " /odm ",        "/dev/block/dm-4" },
+    { nullptr,         nullptr },
+};
+
+static void write_spoofed_mount_line(int mem_fd, char* line, size_t line_len, void*) {
+    char* rw_delim = strstr(line, ",rw,");
+    if (rw_delim) { rw_delim[1] = 'r'; rw_delim[2] = 'o'; }
+    rw_delim = strstr(line, " rw,");
+    if (rw_delim) { rw_delim[1] = 'r'; rw_delim[2] = 'o'; }
+    rw_delim = strstr(line, ",rw ");
+    if (rw_delim) { rw_delim[1] = 'r'; rw_delim[2] = 'o'; }
+
+    if (!strstr(line, "/dev/block/loop")) {
+        const char* replacement = nullptr;
+        for (const MountDm* m = kMountDm; m->mnt; ++m) {
+            if (strstr(line, m->mnt)) { replacement = m->dev; break; }
+        }
+        if (!replacement &&
+            (strstr(line, " / / ") || strstr(line, " / ext4") ||
+             strstr(line, " / erofs") || strstr(line, " / f2fs")))
+            replacement = "/dev/block/dm-0";
+
+        if (replacement) {
+            char* dev_start = strstr(line, "/dev/block/");
+            if (!dev_start) dev_start = strstr(line, "/dev/root");
+
+            if (dev_start) {
+                char* dev_end = strchr(dev_start, ' ');
+                if (!dev_end) dev_end = dev_start + strlen(dev_start);
+                raw_write(mem_fd, line, dev_start - line);
+                raw_write(mem_fd, replacement, strlen(replacement));
+                raw_write(mem_fd, dev_end, line_len - (dev_end - line));
+                return;
+            }
+        }
+    }
+    raw_write(mem_fd, line, line_len);
+}
+
+static bool drop_proc_line(const char* line, void* ctx) {
+    return should_filter_line(*static_cast<ProcFilterType*>(ctx), line);
+}
+
+int obscura_hide_filter_proc(const char* path) {
+    if (!is_app_process()) return -1;
+    if (!path || reinterpret_cast<uintptr_t>(path) < 0x1000000) return -1;
+
+    int saved_errno = errno;
+    ProcFilterType type = get_proc_filter_type(path);
+    if (type == PROC_FILTER_NONE) { errno = saved_errno; return -1; }
+
+    if (type != PROC_FILTER_CMDLINE) {
+        LineWriter writer = (type == PROC_FILTER_MOUNTS || type == PROC_FILTER_MOUNTINFO)
+                ? write_spoofed_mount_line : write_line_raw;
+        int mem_fd = filter_file_with(path, drop_proc_line, writer, &type);
+        errno = saved_errno;
+        return mem_fd;
+    }
+
+    size_t file_size = 0;
+    char* content = read_file_raw(path, &file_size);
+    if (!content) { errno = saved_errno; return -1; }
+
+    int mem_fd = create_encoded_memfd(path);
+    if (mem_fd < 0) { free(content); errno = saved_errno; return -1; }
+
+    filter_cmdline(mem_fd, content, file_size);
+
+    free(content);
+    raw_lseek(mem_fd, 0, SEEK_SET);
+    errno = saved_errno;
+    return mem_fd;
+}
+
+static const char* const kSepolicyFilterPaths[] = {
+    "/system/etc/selinux/plat_service_contexts", "/system/etc/selinux/plat_seapp_contexts",
+    "/system/etc/selinux/plat_file_contexts", "/system/etc/selinux/plat_property_contexts",
+    "/system/etc/selinux/plat_sepolicy.cil", "/system_ext/etc/selinux/system_ext_service_contexts",
+    "/system_ext/etc/selinux/system_ext_seapp_contexts", "/system_ext/etc/selinux/system_ext_file_contexts",
+    "/system_ext/etc/selinux/system_ext_property_contexts", "/system_ext/etc/selinux/system_ext_sepolicy.cil",
+    "/product/etc/selinux/product_service_contexts", "/product/etc/selinux/product_seapp_contexts",
+    "/product/etc/selinux/product_file_contexts", "/product/etc/selinux/product_property_contexts",
+    "/vendor/etc/selinux/vendor_file_contexts", "/vendor/etc/selinux/vendor_service_contexts",
+    "/vendor/etc/selinux/vendor_hwservice_contexts", "/vendor/etc/selinux/vendor_property_contexts",
+    "/vendor/etc/selinux/vendor_sepolicy.cil", "/vendor/etc/selinux/plat_pub_versioned.cil", nullptr
+};
+
+int obscura_hide_filter_sepolicy(const char* path) {
+    if (!path) return -1;
+    if (!is_app_process()) return -1;
+    if (!path || reinterpret_cast<uintptr_t>(path) < 0x1000000) return -1;
+
+    int saved_errno = errno;
+    bool match = false;
+    for (const char* const* p = kSepolicyFilterPaths; *p; ++p) {
+        if (strcmp(path, *p) == 0) { match = true; break; }
+    }
+    if (!match) { errno = saved_errno; return -1; }
+
+    int mem_fd = filter_file_with(path, [](const char* line, void*) {
+        return strstr(line, "lineage") != nullptr || strstr(line, "ascp") != nullptr || strstr(line, "paranoid") != nullptr;
+    }, write_line_raw, nullptr);
+    errno = saved_errno;
+    return mem_fd;
+}
+
+#ifndef OBSCURA_HIDE_FILTER_VINTF
+#define OBSCURA_HIDE_FILTER_VINTF 1
+#endif
+
+#if OBSCURA_HIDE_FILTER_VINTF
+static const char* const kVintfFilterPaths[] = {
+    "/system/etc/vintf/compatibility_matrix.xml", "/system/etc/vintf/compatibility_matrix.device.xml",
+    "/vendor/etc/vintf/compatibility_matrix.xml", "/vendor/etc/vintf/compatibility_matrix.device.xml",
+    "/product/etc/vintf/compatibility_matrix.xml", "/product/etc/vintf/compatibility_matrix.device.xml",
+    "/system_ext/etc/vintf/compatibility_matrix.xml", "/system_ext/etc/vintf/compatibility_matrix.device.xml",
+    "/odm/etc/vintf/compatibility_matrix.xml", "/odm/etc/vintf/compatibility_matrix.device.xml",
+    "/system/etc/vintf/manifest.xml", "/vendor/etc/vintf/manifest.xml", "/product/etc/vintf/manifest.xml",
+    "/system_ext/etc/vintf/manifest.xml", "/odm/etc/vintf/manifest.xml", nullptr
+};
+
+static const char* const kVintfFilterKeywords[] = {
+    "ascp", "paranoid", "lineage", "Lineage", nullptr
+};
+#endif
+
+int obscura_hide_filter_vintf(const char* path) {
+#if !OBSCURA_HIDE_FILTER_VINTF
+    (void) path;
+    return -1;
+#else
+    if (!is_app_process()) return -1;
+    if (!path || reinterpret_cast<uintptr_t>(path) < 0x1000000) return -1;
+
+    int saved_errno = errno;
+    bool match = false;
+    for (const char* const* p = kVintfFilterPaths; *p; ++p) {
+        if (strcmp(path, *p) == 0) { match = true; break; }
+    }
+    if (!match) { errno = saved_errno; return -1; }
+
+    struct VintfCtx {
+        int skip_depth;
+    } ctx = {};
+    int mem_fd = filter_file_with(path, [](const char* line, void* raw_ctx) {
+        VintfCtx* ctx = static_cast<VintfCtx*>(raw_ctx);
+        bool keyword_hit = line_contains_any(line, kVintfFilterKeywords);
+        bool opens_block = strstr(line, "<hal") != nullptr || strstr(line, "<interface") != nullptr;
+        bool closes_block = strstr(line, "</hal>") != nullptr || strstr(line, "</interface>") != nullptr;
+
+        if (ctx->skip_depth > 0) {
+            if (opens_block) ctx->skip_depth++;
+            if (closes_block) ctx->skip_depth--;
+            return true;
+        }
+        if (keyword_hit) {
+            if (opens_block && !closes_block) ctx->skip_depth = 1;
+            return true;
+        }
+        return false;
+    }, write_line_raw, &ctx);
+    if (mem_fd >= 0 && ctx.skip_depth != 0) {
+        obscura_hide_unregister_fd(mem_fd);
+        raw_close(mem_fd);
+        errno = saved_errno;
+        return -1;
+    }
+    errno = saved_errno;
+    return mem_fd;
+#endif
+}
+
+static const char* const kBuildPropPaths[] = {
+    "/system/build.prop", "/system/etc/build.prop",
+    "/vendor/build.prop", "/vendor/etc/build.prop",
+    "/product/build.prop", "/product/etc/build.prop",
+    "/system_ext/build.prop", "/system_ext/etc/build.prop",
+    "/odm/build.prop", "/odm/etc/build.prop",
+    nullptr
+};
+
+int obscura_hide_filter_build_prop(const char* path) {
+    if (!path || reinterpret_cast<uintptr_t>(path) < 0x1000000) return -1;
+    if (!is_app_process()) return -1;
+
+    int saved_errno = errno;
+    bool match = false;
+    for (const char* const* p = kBuildPropPaths; *p; ++p) {
+        if (strcmp(path, *p) == 0) { match = true; break; }
+    }
+    if (!match) { errno = saved_errno; return -1; }
+
+    int mem_fd = filter_file_with(path, [](const char* line, void*) {
+        if (strstr(line, "ro.ascp.") || strstr(line, "ro.lineage.") ||
+            strstr(line, "ro.paranoid.") || strstr(line, "ro.custom.")) {
+            return true; // drop line
+        }
+        return false;
+    }, [](int mem_fd, char* line, size_t line_len, void*) {
+        if (strstr(line, ".build.tags=") || strncmp(line, "ro.build.tags=", 14) == 0) {
+            const char* nl = strchr(line, '\n');
+            const char* spoof = "ro.build.tags=release-keys\n";
+            if (!nl) spoof = "ro.build.tags=release-keys";
+            raw_write(mem_fd, spoof, strlen(spoof));
+            return;
+        }
+        if (strstr(line, ".build.type=") || strncmp(line, "ro.build.type=", 14) == 0) {
+            const char* nl = strchr(line, '\n');
+            const char* spoof = "ro.build.type=user\n";
+            if (!nl) spoof = "ro.build.type=user";
+            raw_write(mem_fd, spoof, strlen(spoof));
+            return;
+        }
+        char* hit = strstr(line, "dev-keys");
+        if (!hit) hit = strstr(line, "test-keys");
+        if (hit) {
+            memcpy(hit, "release-keys", 12);
+        }
+        raw_write(mem_fd, line, line_len);
+    }, nullptr);
+
+    errno = saved_errno;
+    return mem_fd;
+}
+
+static const char* const kSpoofedEmptyProps[] = {
+    "ro.modversion",
+    "init.svc_debug_pid.adb_root",
+    "init.svc.adb_root",
+    "service.adb.root",
+    nullptr
+};
+
+struct PropOverride { const char* name; const char* value; };
+static const PropOverride kSpoofedValueProps[] = {
+    {"ro.debuggable", "0"},
+    {"ro.build.type", "user"},
+    {"ro.build.tags", "release-keys"},
+    {"ro.secure", "1"},
+    {"ro.adb.secure", "1"},
+    {nullptr, nullptr}
+};
+
+const char* obscura_hide_get_prop_override(const char* name) {
+    if (!name || reinterpret_cast<uintptr_t>(name) < 0x1000000) return nullptr;
+    if (!obscura_hide_is_app_process()) return nullptr;
+
+    for (const PropOverride* o = kSpoofedValueProps; o->name; ++o) {
+        if (strcmp(name, o->name) == 0) return o->value;
+    }
+
+    size_t nlen = strlen(name);
+    if ((nlen >= 11 && strcmp(name + nlen - 11, ".build.tags") == 0) ||
+        strcmp(name, "ro.build.tags") == 0 ||
+        strcmp(name, "ro.build.keys") == 0) {
+        return "release-keys";
+    }
+
+    if ((nlen >= 11 && strcmp(name + nlen - 11, ".build.type") == 0) ||
+        strcmp(name, "ro.build.type") == 0) {
+        return "user";
+    }
+
+    if (strcmp(name, "init.svc.adbd") == 0) {
+        return "stopped";
+    }
+
+    return nullptr;
+}
+
+bool obscura_hide_should_spoof_prop(const char* name, char* value) {
+    if (!name || !value) return false;
+    if (reinterpret_cast<uintptr_t>(name) < 0x1000000) return false;
+    if (reinterpret_cast<uintptr_t>(value) < 0x1000000) return false;
+    if (!obscura_hide_is_app_process()) return false;
+
+    if (obscura_hide_should_hide_prop(name)) {
+        value[0] = '\0';
+        return true;
+    }
+
+    const char* override_val = obscura_hide_get_prop_override(name);
+    if (override_val) {
+        strcpy(value, override_val);
+        return true;
+    }
+
+    if (strstr(name, "build.fingerprint") || strstr(name, "build.description") || strstr(name, "build.flavor")) {
+        char* hit = strstr(value, "dev-keys");
+        if (!hit) hit = strstr(value, "test-keys");
+        if (hit) {
+            memcpy(hit, "release-keys", 12);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool obscura_hide_should_hide_prop(const char* name) {
+    if (!name || reinterpret_cast<uintptr_t>(name) < 0x1000000) return false;
+    if (!obscura_hide_is_app_process()) return false;
+
+    if (strncmp(name, "ro.ascp.", 8) == 0 ||
+        strncmp(name, "ro.paranoid.", 12) == 0 ||
+        strncmp(name, "ro.lineage.", 11) == 0 ||
+        strncmp(name, "ro.custom.", 10) == 0 ||
+        strstr(name, "lineage") != nullptr) {
+        return true;
+    }
+
+    for (const char* const* p = kSpoofedEmptyProps; *p; ++p) {
+        if (strcmp(name, *p) == 0) return true;
+    }
+
+    return false;
+}
+
+bool obscura_hide_is_app_process() {
+    return is_app_process();
+}
+
+static const PartitionDevEntry* find_partition_entry(const char* path) {
+    if (!path) return nullptr;
+    for (const PartitionDevEntry* e = kPartitionDmMap; e->path; ++e) {
+        if (strcmp(path, e->path) == 0) return e;
+    }
+    return nullptr;
+}
+
+void obscura_hide_spoof_stat(const char* path, struct stat* sb) {
+    if (!is_app_process() || !path || !sb) return;
+    if (strcmp(path, "/data/local/tmp") == 0) { sb->st_ino = 4223; return; }
+    const PartitionDevEntry* e = find_partition_entry(path);
+    if (e && major(sb->st_dev) != DM_MAJOR) sb->st_dev = makedev(DM_MAJOR, e->dm_minor);
+}
+
+void obscura_hide_spoof_statx(const char* path, struct statx* sx) {
+    if (!is_app_process() || !path || !sx) return;
+    const PartitionDevEntry* e = find_partition_entry(path);
+    if (e && sx->stx_dev_major != DM_MAJOR) {
+        sx->stx_dev_major = DM_MAJOR;
+        sx->stx_dev_minor = e->dm_minor;
+    }
+}
+
+void obscura_hide_spoof_fd_stat(int fd, struct stat* sb) {
+    if (fd < 0 || !sb) return;
+    if (!is_tracked_fd(fd)) return;
+    if (!is_app_process()) return;
+
+    int saved_errno = errno;
+    char real_path[512];
+    if (resolve_encoded_memfd_path(fd, real_path, sizeof(real_path))) {
+        struct stat real_sb;
+        if (raw_fstatat(AT_FDCWD, real_path, &real_sb, 0) == 0) {
+            *sb = real_sb;
+        } else {
+            sb->st_dev = makedev(0, 0);
+            sb->st_ino = 0;
+        }
+    }
+    errno = saved_errno;
+}
+
+void obscura_hide_spoof_fd_statx(int fd, unsigned mask, struct statx* sx) {
+    if (fd < 0 || !sx) return;
+    if (!is_tracked_fd(fd)) return;
+    if (!is_app_process()) return;
+
+    int saved_errno = errno;
+    char real_path[512];
+    if (resolve_encoded_memfd_path(fd, real_path, sizeof(real_path))) {
+        struct statx real_sx;
+        if (raw_statx(AT_FDCWD, real_path, 0, mask, &real_sx) == 0) {
+            *sx = real_sx;
+        } else {
+            sx->stx_dev_major = 0;
+            sx->stx_dev_minor = 0;
+            sx->stx_ino = 0;
+        }
+    }
+    errno = saved_errno;
+}
+
+void obscura_hide_spoof_fd_statfs(int fd, struct statfs* sf) {
+    if (fd < 0 || !sf) return;
+    if (!is_tracked_fd(fd)) return;
+    if (!is_app_process()) return;
+
+    int saved_errno = errno;
+    char real_path[512];
+    if (resolve_encoded_memfd_path(fd, real_path, sizeof(real_path))) {
+        struct statfs real_sf;
+        if (raw_statfs(real_path, &real_sf) == 0) {
+            *sf = real_sf;
+        } else {
+            sf->f_type = PROC_SUPER_MAGIC;
+        }
+    }
+    errno = saved_errno;
+}

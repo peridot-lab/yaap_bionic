@@ -32,7 +32,10 @@
 #include <system_properties/prop_area.h>
 #include <system_properties/system_properties.h>
 
+#include <string.h>
+
 #include "private/bionic_defs.h"
+#include "obscura_hide.h"
 
 static SystemProperties system_properties;
 static_assert(__is_trivially_constructible(SystemProperties),
@@ -66,12 +69,67 @@ uint32_t __system_property_area_serial() {
 
 __BIONIC_WEAK_FOR_NATIVE_BRIDGE
 const prop_info* __system_property_find(const char* name) {
+  if (obscura_hide_should_hide_prop(name)) {
+    return nullptr;
+  }
   return system_properties.Find(name);
 }
 
 __BIONIC_WEAK_FOR_NATIVE_BRIDGE
 int __system_property_read(const prop_info* pi, char* name, char* value) {
-  return system_properties.Read(pi, name, value);
+  int len = system_properties.Read(pi, name, value);
+  if (name && obscura_hide_should_spoof_prop(name, value)) {
+    return strlen(value);
+  }
+  return len;
+}
+
+struct ReadCallbackOverrideCtx {
+    void (*original_callback)(void* cookie, const char* name, const char* value, uint32_t serial);
+    void* original_cookie;
+};
+
+static uint32_t spoof_serial(bool is_ro, uint32_t base_serial, uint32_t value_len) {
+    if (is_ro)
+        return (value_len < PROP_VALUE_MAX) ? (value_len << 24)
+                                            : ((50u << 24) | (1u << 16));
+    return (base_serial & 0xffffffu) | (value_len << 24);
+}
+
+static void read_callback_intercept(void* cookie, const char* name, const char* value,
+                                    uint32_t serial) {
+    auto* ctx = static_cast<ReadCallbackOverrideCtx*>(cookie);
+
+    if (!obscura_hide_is_app_process()) {
+        ctx->original_callback(ctx->original_cookie, name, value, serial);
+        return;
+    }
+
+    bool is_ro = (strncmp(name, "ro.", 3) == 0);
+
+    if (obscura_hide_should_hide_prop(name)) {
+        ctx->original_callback(ctx->original_cookie, name, "",
+                               is_ro ? 0u : (serial & 0xffffffu));
+        return;
+    }
+    const char* effective_val = obscura_hide_get_prop_override(name);
+    char buf[PROP_VALUE_MAX];
+    if (!effective_val) {
+        effective_val = value;
+        if (strstr(name, "build.fingerprint") || strstr(name, "build.description") || strstr(name, "build.flavor")) {
+            strncpy(buf, value, sizeof(buf) - 1);
+            buf[sizeof(buf) - 1] = '\0';
+            char* hit = strstr(buf, "dev-keys");
+            if (!hit) hit = strstr(buf, "test-keys");
+            if (hit) {
+                memcpy(hit, "release-keys", 12);
+                effective_val = buf;
+            }
+        }
+    }
+    uint32_t len = static_cast<uint32_t>(strlen(effective_val));
+    ctx->original_callback(ctx->original_cookie, name, effective_val,
+                           spoof_serial(is_ro, serial, len));
 }
 
 __BIONIC_WEAK_FOR_NATIVE_BRIDGE
@@ -79,12 +137,17 @@ void __system_property_read_callback(const prop_info* pi,
                                      void (*callback)(void* cookie, const char* name,
                                                       const char* value, uint32_t serial),
                                      void* cookie) {
-  return system_properties.ReadCallback(pi, callback, cookie);
+  ReadCallbackOverrideCtx ctx{callback, cookie};
+  return system_properties.ReadCallback(pi, read_callback_intercept, &ctx);
 }
 
 __BIONIC_WEAK_FOR_NATIVE_BRIDGE
 int __system_property_get(const char* name, char* value) {
-  return system_properties.Get(name, value);
+  int len = system_properties.Get(name, value);
+  if (obscura_hide_should_spoof_prop(name, value)) {
+    return strlen(value);
+  }
+  return len;
 }
 
 __BIONIC_WEAK_FOR_NATIVE_BRIDGE
@@ -100,13 +163,28 @@ int __system_property_add(const char* name, unsigned int namelen, const char* va
 
 __BIONIC_WEAK_FOR_NATIVE_BRIDGE
 uint32_t __system_property_serial(const prop_info* pi) {
-  // N.B. a previous version of this function was much heavier-weight
-  // and enforced acquire semantics, so give our load here acquire
-  // semantics just in case somebody depends on
-  // __system_property_serial enforcing memory order, e.g., in case
-  // someone spins on the result of this function changing before
-  // loading some value.
-  return atomic_load_explicit(&pi->serial, memory_order_acquire);
+  if (!pi) return 0;
+  uint32_t real_serial = atomic_load_explicit(&pi->serial, memory_order_acquire);
+
+  if (!obscura_hide_is_app_process()) return real_serial;
+
+  const char* name = pi->name;
+  bool is_ro = (strncmp(name, "ro.", 3) == 0);
+
+  if (obscura_hide_should_hide_prop(name)) {
+      return is_ro ? 0u : (real_serial & 0xffffffu);
+  }
+
+  const char* override_val = obscura_hide_get_prop_override(name);
+  if (override_val) {
+      return spoof_serial(is_ro, real_serial,
+                          static_cast<uint32_t>(strlen(override_val)));
+  }
+
+  if (is_ro)
+      return spoof_serial(is_ro, real_serial, real_serial >> 24);
+
+  return real_serial;
 }
 
 __BIONIC_WEAK_FOR_NATIVE_BRIDGE
@@ -125,9 +203,35 @@ const prop_info* __system_property_find_nth(unsigned n) {
   return system_properties.FindNth(n);
 }
 
+struct ForeachOverrideCtx {
+    void (*original_callback)(const prop_info* pi, void* cookie);
+    void* original_cookie;
+};
+
+struct ForeachReadCtx {
+    const prop_info* pi;
+    ForeachOverrideCtx* foreach_ctx;
+};
+
+static void foreach_read_callback(void* cookie, const char* name, const char*, uint32_t) {
+    auto* ctx = static_cast<ForeachReadCtx*>(cookie);
+    if (obscura_hide_should_hide_prop(name)) {
+        return;
+    }
+    ctx->foreach_ctx->original_callback(ctx->pi, ctx->foreach_ctx->original_cookie);
+}
+
+static void foreach_callback_intercept(const prop_info* pi, void* cookie) {
+    auto* ctx = static_cast<ForeachOverrideCtx*>(cookie);
+    ForeachReadCtx read_ctx{pi, ctx};
+    system_properties.ReadCallback(pi, foreach_read_callback, &read_ctx);
+}
+
 __BIONIC_WEAK_FOR_NATIVE_BRIDGE
 int __system_property_foreach(void (*propfn)(const prop_info* pi, void* cookie), void* cookie) {
-  return system_properties.Foreach(propfn, cookie);
+    if (!propfn) return -1;
+    ForeachOverrideCtx ctx{propfn, cookie};
+    return system_properties.Foreach(foreach_callback_intercept, &ctx);
 }
 
 __BIONIC_WEAK_FOR_NATIVE_BRIDGE
