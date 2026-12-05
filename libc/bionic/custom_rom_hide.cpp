@@ -94,6 +94,8 @@ static const PrefixEntry kRomArtifactPrefixes[] = {
     PE("org.libremobileos."),
     PE("com.crdroid."),
     PE("lineage-sdk"),
+    PE("com.yaap."),
+    PE("org.yaap."),
     PE("lineagesettings"),
     PE("co.aospa."),
     PE("com.android.axion."),
@@ -105,7 +107,7 @@ static const PrefixEntry kRomArtifactPrefixes[] = {
 
 static const PrefixEntry kProcFilterKeywords[] = {
     PE("lineage"), PE("Lineage"), PE("crdroid"), PE("crDroid"),
-    PE("omnirom"), PE("aospa"),
+    PE("omnirom"), PE("aospa"), PE("yaap"),
     { nullptr, 0 }
 };
 
